@@ -38,6 +38,8 @@ Current timing:
 Bad posture > 1.5 s
 → Stem bends
 
+(Good-posture blips shorter than 1 s don't reset the bad timer.)
+
 Bad posture > 8 s
 → Stem bends further and petals close
 
@@ -52,18 +54,43 @@ Good posture > 3 s
 ## Servo Connections
 
 ```text
-Servo 1 → Stem tendon 1 → GP15
-Servo 2 → Stem tendon 2 → GP14
-Servo 3 → Stem tendon 3 → GP13
-Servo 4 → Inner petal string → GP12
-Servo 5 → Outer petal / sliding collar string → GP11
+Servo 1 → Stem tendon, bends LEFT → GP15
+Servo 2 → Outer petal string → GP14
+Servo 3 → Inner petal string → GP13
+Servo 4 → Stem tendon, bends RIGHT → GP12
+Servo 5 → Stem tendon 3 → GP11
 ```
 
-Servos 1–3 control stem bending.
+The stem bends toward the side the user leans to, as seen in the camera window (which isn't mirrored). Only one of the two stem servos pulls at a time; the other stays at 0:
 
-Servo 4 tightens the inner petal string to close the flower.
+```text
+Lean LEFT  → Servo 1 pulls (90° when bad, 180° when bad for longer)
+Lean RIGHT → Servo 4 pulls (90° when bad, 180° when bad for longer)
+```
 
-Servo 5 controls the outer string connected to the sliding collar.
+The side is decided from the head and torso shift added up over the first 1.5 s of bad posture.
+
+While the stem is bent, leaning to the other side for 1 s (`DIRECTION_SWITCH_SECONDS`) switches the bend straight across, without sitting up straight first. The petals stay as they are. The old side's servo lets go first, then the new side's servo pulls about 1 s later, so the two tendons never fight:
+
+```text
+Bent right → bent left:   0,0,0,90,0  →  0,0,0,0,0  →  90,0,0,0,0
+Closed right → closed left:  0,180,180,180,0  →  0,180,180,0,0  →  180,180,180,0,0
+``` If the flower bends the wrong way, swap `LEFT_STEM_SERVO` and `RIGHT_STEM_SERVO` in `posture_flower.py`.
+
+Servo 5 is a stem tendon that isn't used for bending yet.
+
+Servo 2 never moves while servo 1 or servo 4 is above 160° (`STEM_MAX_WHILE_S2_MOVES`). That stem servo is backed off first so the string doesn't snap.
+
+Servo 3 pulls the inner petal string to close the flower (0° = loose, 180° = tight).
+
+Servo 2 controls the outer petal string (0° = tight, 180° = loose).
+
+The petal servos always move one after the other, about 1 second apart (`PETAL_STEP_SECONDS`):
+
+```text
+Closing: Servo 2 → 180 (loosen outer), then Servo 3 → 180 (pull inner)
+Opening: Servo 3 → 0   (release inner), then Servo 2 → 0   (tighten outer)
+```
 
 ## Servo Power
 
@@ -257,7 +284,7 @@ S1,S2,S3,S4,S5
 Example:
 
 ```text
-60,0,0,45,45
+180,180,180,0,0
 ```
 
 Each number represents the target angle for one servo.
@@ -339,7 +366,8 @@ Result:
 After bad posture is maintained for approximately 1.5 seconds:
 
 ```text
-45,0,0,0,0
+90,0,0,0,0     (leaning left)
+0,0,0,90,0     (leaning right)
 ```
 
 Result:
@@ -349,17 +377,19 @@ Result:
 
 ## Prolonged Bad Posture
 
-After bad posture continues for approximately 8 seconds:
+After bad posture continues for approximately 8 seconds, two commands are sent:
 
 ```text
-60,0,0,45,45
+Leaning left:            Leaning right:
+160,180,0,0,0            0,180,0,160,0
+180,180,180,0,0          0,180,180,180,0
 ```
 
 Result:
 
-- Stem bends further
-- Servo 4 tightens the inner petal string
-- Servo 5 releases the outer/sliding-collar string
+- Stem bends further (the pulling stem servo stops at 160° while servo 2 moves)
+- Servo 2 loosens the outer petal string first
+- Servo 3 then pulls the inner petal string
 - Petals close
 
 ## Recovery
@@ -367,13 +397,18 @@ Result:
 After good posture is maintained for approximately 3 seconds:
 
 ```text
+0,180,0,0,0
 0,0,0,0,0
 ```
 
 Result:
 
 - Stem returns upright
+- Servo 3 releases the inner petal string first
+- Servo 2 then tightens the outer petal string
 - Petals reopen
+
+(If the petals were still open, only `0,0,0,0,0` is sent.)
 
 ---
 

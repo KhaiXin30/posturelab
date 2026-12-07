@@ -39,6 +39,14 @@ PROLONGED_BAD_SECONDS = 8.0
 # Good posture must continue before flower resets
 RECOVERY_SECONDS = 3.0
 
+# A good-posture blip shorter than this does NOT reset the bad timer
+# (stops MediaPipe jitter from restarting the 8 s petal countdown)
+BAD_RESET_GRACE_SECONDS = 1.0
+
+# While the stem is bent, leaning to the OTHER side for this long
+# switches the bend straight across (no need to sit up straight first)
+DIRECTION_SWITCH_SECONDS = 1.0
+
 # Frames used to learn your good posture
 CALIBRATION_FRAMES = 60
 
@@ -52,12 +60,55 @@ TORSO_THRESHOLD = 5.0
 
 
 # ============================================================
+# DISPLAY
+# ============================================================
+
+# On-screen text colour (B, G, R). (0, 0, 0) = black
+TEXT_COLOR = (0, 0, 0)
+
+
+# ============================================================
 # SERVO STATES
 #
-# S1-S3 = stem tendons
-# S4    = inside petal tendon
-# S5    = outside petal tendon
+# S1         = stem tendon, bends the stem LEFT  (see LEFT_STEM_SERVO)
+# S4         = stem tendon, bends the stem RIGHT (see RIGHT_STEM_SERVO)
+# S5         = stem tendon, not used for bending right now
+# S2         = outer petal string  (0 = tight, 180 = loose)
+# S3         = inner petal string  (0 = loose, 180 = pulls petals closed)
+#
+# Moves are sequenced (see build_servo_steps):
+#   Closing: S2 -> 180 first (loosen outer), THEN S3 -> 180 (pull inner)
+#   Opening: S3 -> 0   first (release inner), THEN S2 -> 0   (tighten outer)
+#   S2 never moves while S1 or S4 is above STEM_MAX_WHILE_S2_MOVES:
+#   that stem servo is backed off first so the string doesn't snap.
+#
+# Only ONE of S1 / S4 pulls at a time: the side the user leans to.
 # ============================================================
+
+# Seconds to wait between sequenced steps,
+# so one servo finishes before the next starts
+PETAL_STEP_SECONDS = 1.0
+
+# Highest stem angle allowed (S1 or S4) while S2 is moving
+STEM_MAX_WHILE_S2_MOVES = 160
+STEM_SERVOS_LIMITED_WHILE_S2_MOVES = ("S1", "S4")
+
+STEM_SERVOS = ("S1", "S4", "S5")
+
+# Which servo bends the stem toward each side.
+# LEFT / RIGHT = the user's lean as seen in the camera window
+# (the window is not mirrored). If the flower bends the wrong
+# way, swap these two.
+LEFT_STEM_SERVO = "S1"
+RIGHT_STEM_SERVO = "S4"
+
+# Stem angle for the side that is pulling
+STEM_BAD_ANGLE = 90
+STEM_PROLONGED_ANGLE = 180
+
+# Petal angles when the flower is closed
+OUTER_PETAL_LOOSE = 180
+INNER_PETAL_TIGHT = 180
 
 # GOOD:
 # Stem upright + flower open
@@ -69,30 +120,30 @@ GOOD_SERVOS = {
     "S5": 0
 }
 
-# BAD:
-# Stem bends, flower stays open
-BAD_SERVOS = {
-    "S1": 45,
-    "S2": 0,
-    "S3": 0,
-    "S4": 0,
-    "S5": 0
-}
 
-# PROLONGED BAD:
-# Stem bends more + petals close
-PROLONGED_BAD_SERVOS = {
-    "S1": 60,
-    "S2": 0,
-    "S3": 0,
+def bad_servos(direction, prolonged):
+    """
+    BAD:           stem bends toward `direction`, flower stays open
+    PROLONGED BAD: stem bends further toward `direction` + petals close
 
-    # S4 tightens inside tendon
-    "S4": 45,
+    Only the stem servo for that side pulls; the other one stays at 0.
+    """
 
-    # S5 should be wound/mounted in the opposite direction
-    # so +45 causes the outside tendon to loosen
-    "S5": 45
-}
+    servos = GOOD_SERVOS.copy()
+
+    if direction == "LEFT":
+        stem_servo = LEFT_STEM_SERVO
+    else:
+        stem_servo = RIGHT_STEM_SERVO
+
+    if prolonged:
+        servos[stem_servo] = STEM_PROLONGED_ANGLE
+        servos["S2"] = OUTER_PETAL_LOOSE
+        servos["S3"] = INNER_PETAL_TIGHT
+    else:
+        servos[stem_servo] = STEM_BAD_ANGLE
+
+    return servos
 
 
 # ============================================================
@@ -124,17 +175,214 @@ if SERIAL_ENABLED:
         ser = None
 
 
-# Remember what was last sent
+# Last command actually written to the Pico
 last_sent_targets = None
 
+# Final target of the current sequence
+goal_targets = None
 
-def send_servo_targets(servos):
+# Commands still waiting to be sent, and when the next one is due
+pending_steps = []
+next_step_time = 0.0
+
+
+def build_servo_steps(current, target):
+    """
+    Split a move into ordered steps so the petal strings
+    never fight each other.
+    """
+
+    if current is None:
+        return [target.copy()]
+
+    steps = []
+    start = current
+
+    # Switching sides: let the old stem tendon go slack
+    # before the new one pulls
+    released = release_old_stem_side(current, target)
+
+    if released is not None:
+        steps.append(released)
+        start = released
+
+    steps += order_petal_steps(start, target)
+
+    return protect_stem_during_s2(
+        current,
+        steps
+    )
+
+
+def release_old_stem_side(current, target):
+    """
+    If one stem side loosens while the other side tightens,
+    return a step where only the loosening happens.
+    Otherwise return None.
+    """
+
+    sides = (LEFT_STEM_SERVO, RIGHT_STEM_SERVO)
+
+    loosening = [
+        n for n in sides if target[n] < current[n]
+    ]
+
+    tightening = [
+        n for n in sides if target[n] > current[n]
+    ]
+
+    if not loosening or not tightening:
+        return None
+
+    released = current.copy()
+
+    for n in loosening:
+        released[n] = target[n]
+
+    return released
+
+
+def order_petal_steps(current, target):
+    """
+    Closing: loosen outer (S2) before pulling inner (S3).
+    Opening: release inner (S3) before tightening outer (S2).
+    """
+
+    petals_change = (
+        current["S2"] != target["S2"]
+        or
+        current["S3"] != target["S3"]
+    )
+
+    if not petals_change:
+        return [target.copy()]
+
+    # Step 1: stem moves, plus the petal servo that has to go first
+    first = current.copy()
+
+    for name in STEM_SERVOS:
+        first[name] = target[name]
+
+    closing = target["S3"] > current["S3"]
+
+    if closing:
+        # Loosen the outer string before pulling the inner one
+        first["S2"] = target["S2"]
+    else:
+        # Release the inner string before tightening the outer one
+        first["S3"] = target["S3"]
+
+    steps = [first, target.copy()]
+
+    if steps[0] == steps[1]:
+        steps = [target.copy()]
+
+    return steps
+
+
+def protect_stem_during_s2(current, steps):
+    """
+    Whenever S2 moves, S1 and S4 must be at or below
+    STEM_MAX_WHILE_S2_MOVES.
+    If one is already above it, back it off in its own step first.
+    If the sequence ends with it above the limit, restore it last.
+    """
+
+    limit = STEM_MAX_WHILE_S2_MOVES
+    limited = STEM_SERVOS_LIMITED_WHILE_S2_MOVES
+
+    safe_steps = []
+    prev = current
+
+    for step in steps:
+
+        s2_moves = step["S2"] != prev["S2"]
+
+        if s2_moves and any(prev[n] > limit for n in limited):
+            backed_off = prev.copy()
+            for n in limited:
+                backed_off[n] = min(prev[n], limit)
+            safe_steps.append(backed_off)
+
+        if s2_moves and any(step[n] > limit for n in limited):
+            capped = step.copy()
+            for n in limited:
+                capped[n] = min(step[n], limit)
+            safe_steps.append(capped)
+        else:
+            safe_steps.append(step.copy())
+
+        prev = step
+
+    final = steps[-1]
+
+    if safe_steps[-1] != final:
+        safe_steps.append(final.copy())
+
+    # Drop steps that repeat the one before them
+    result = []
+
+    for step in safe_steps:
+        if not result or result[-1] != step:
+            result.append(step)
+
+    return result
+
+
+def send_servo_targets(servos, force=False):
+    """
+    Queue a new servo target. The first step is sent right away;
+    any later step is sent by process_servo_queue().
+
+    force=True always sends, even if this target was already sent
+    (used for calibration so every servo is really at 0).
+    """
+
+    global goal_targets, pending_steps
+
+    # Don't repeatedly queue the same target
+    if servos == goal_targets and not force:
+        return
+
+    goal_targets = servos.copy()
+
+    pending_steps = build_servo_steps(
+        last_sent_targets,
+        servos
+    )
+
+    # If a step was sent less than PETAL_STEP_SECONDS ago,
+    # wait for it to finish before starting the new sequence
+    process_servo_queue()
+
+
+def process_servo_queue():
+    """
+    Call every frame. Sends the next queued step once its delay is up.
+    """
+
+    global pending_steps, next_step_time
+
+    if not pending_steps:
+        return
+
+    if time.monotonic() < next_step_time:
+        return
+
+    write_servo_command(
+        pending_steps.pop(0)
+    )
+
+    next_step_time = (
+        time.monotonic()
+        +
+        PETAL_STEP_SECONDS
+    )
+
+
+def write_servo_command(servos):
 
     global last_sent_targets
-
-    # Don't repeatedly send the same command
-    if servos == last_sent_targets:
-        return
 
     command = (
         f"{servos['S1']},"
@@ -228,6 +476,16 @@ calibration_data = []
 bad_start_time = None
 good_start_time = None
 
+# Lean during the current bad stretch (+ = right, - = left)
+lean_total = 0.0
+
+# Side the stem is bent to: None, "LEFT" or "RIGHT".
+# Locked when the stem first bends, cleared when the flower resets.
+bend_direction = None
+
+# When the user started leaning to the other side of the bend
+switch_start_time = None
+
 current_state = "GOOD"
 
 servo_targets = GOOD_SERVOS.copy()
@@ -303,7 +561,7 @@ def draw_servo_status(
 
             0.6,
 
-            (255, 255, 255),
+            TEXT_COLOR,
 
             2
         )
@@ -330,13 +588,17 @@ with PoseLandmarker.create_from_options(
     print("")
 
 
-    # Start everything at default
+    # Start with every servo at 0
     send_servo_targets(
-        GOOD_SERVOS
+        GOOD_SERVOS,
+        force=True
     )
 
 
     while True:
+
+        # Send the next sequenced servo step when it is due
+        process_servo_queue()
 
         success, frame = camera.read()
 
@@ -612,6 +874,12 @@ with PoseLandmarker.create_from_options(
 
                         bad_start_time = None
 
+                        lean_total = 0.0
+
+                        bend_direction = None
+
+                        switch_start_time = None
+
                         good_start_time = None
 
                         current_state = "GOOD"
@@ -625,8 +893,10 @@ with PoseLandmarker.create_from_options(
                         )
 
 
+                        # Make sure every servo is at 0
                         send_servo_targets(
-                            servo_targets
+                            servo_targets,
+                            force=True
                         )
 
 
@@ -661,19 +931,35 @@ with PoseLandmarker.create_from_options(
                 elif baseline_head is not None:
 
 
-                    head_change = abs(
-
+                    # Signed shifts: + = toward the RIGHT of the camera image
+                    head_shift = (
                         head_offset
                         -
                         baseline_head
                     )
 
-
-                    torso_change = abs(
-
+                    torso_shift = (
                         torso_angle
                         -
                         baseline_torso
+                    )
+
+                    head_change = abs(head_shift)
+
+                    torso_change = abs(torso_shift)
+
+
+                    # Which way the user is leaning this frame.
+                    # Each shift is scaled by its threshold so head
+                    # and torso count equally.
+                    lean_score = (
+                        head_shift / HEAD_THRESHOLD
+                        +
+                        torso_shift / TORSO_THRESHOLD
+                    )
+
+                    lean_side = (
+                        "RIGHT" if lean_score > 0 else "LEFT"
                     )
 
 
@@ -699,14 +985,39 @@ with PoseLandmarker.create_from_options(
 
                         posture_text = "GOOD"
 
-                        # Stop accumulating bad time
-                        bad_start_time = None
+                        # Start of the current good streak
+                        if good_start_time is None:
+
+                            good_start_time = (
+                                time.monotonic()
+                            )
+
+
+                        good_duration = (
+
+                            time.monotonic()
+                            -
+                            good_start_time
+                        )
+
+
+                        # Only a real good streak resets the bad timer,
+                        # not a one-frame blip from MediaPipe jitter
+                        if (
+                            good_duration
+                            >=
+                            BAD_RESET_GRACE_SECONDS
+                        ):
+
+                            bad_start_time = None
+
+                            lean_total = 0.0
+
+                            switch_start_time = None
 
 
                         # Already good
                         if current_state == "GOOD":
-
-                            good_start_time = None
 
                             servo_targets = (
                                 GOOD_SERVOS.copy()
@@ -720,19 +1031,7 @@ with PoseLandmarker.create_from_options(
                         # Flower currently bent
                         else:
 
-                            if good_start_time is None:
-
-                                good_start_time = (
-                                    time.monotonic()
-                                )
-
-
-                            recovery_duration = (
-
-                                time.monotonic()
-                                -
-                                good_start_time
-                            )
+                            recovery_duration = good_duration
 
 
                             flower_state = (
@@ -767,6 +1066,10 @@ with PoseLandmarker.create_from_options(
 
                                 good_start_time = None
 
+                                bend_direction = None
+
+                                switch_start_time = None
+
 
                                 send_servo_targets(
                                     servo_targets
@@ -779,11 +1082,16 @@ with PoseLandmarker.create_from_options(
 
                     else:
 
-                        posture_text = "BAD"
+                        posture_text = (
+                            f"BAD - LEANING {lean_side}"
+                        )
 
                         # Cancel recovery
                         good_start_time = None
 
+                        # Add up the lean over this bad stretch,
+                        # so one noisy frame can't pick the side
+                        lean_total += lean_score
 
                         if bad_start_time is None:
 
@@ -798,6 +1106,73 @@ with PoseLandmarker.create_from_options(
                             -
                             bad_start_time
                         )
+
+
+                        # Pick the side the first time the stem bends
+                        if (
+                            bend_direction is None
+                            and
+                            bad_duration
+                            >=
+                            BAD_CONFIRM_SECONDS
+                        ):
+
+                            bend_direction = (
+                                "RIGHT"
+                                if lean_total > 0
+                                else "LEFT"
+                            )
+
+
+                        # ------------------------------------
+                        # SWITCH SIDES WHILE BENT
+                        # Bad (right) -> bad (left) directly,
+                        # once the new side has held for
+                        # DIRECTION_SWITCH_SECONDS
+                        # ------------------------------------
+
+                        if (
+                            current_state in ("BAD", "PROLONGED_BAD")
+                            and
+                            bend_direction is not None
+                        ):
+
+                            if lean_side == bend_direction:
+
+                                switch_start_time = None
+
+                            else:
+
+                                if switch_start_time is None:
+
+                                    switch_start_time = (
+                                        time.monotonic()
+                                    )
+
+                                if (
+                                    time.monotonic()
+                                    -
+                                    switch_start_time
+                                    >=
+                                    DIRECTION_SWITCH_SECONDS
+                                ):
+
+                                    bend_direction = lean_side
+
+                                    switch_start_time = None
+
+                                    servo_targets = bad_servos(
+                                        bend_direction,
+                                        prolonged=(
+                                            current_state
+                                            ==
+                                            "PROLONGED_BAD"
+                                        )
+                                    )
+
+                                    send_servo_targets(
+                                        servo_targets
+                                    )
 
 
                         # ------------------------------------
@@ -832,8 +1207,9 @@ with PoseLandmarker.create_from_options(
 
                                 current_state = "BAD"
 
-                                servo_targets = (
-                                    BAD_SERVOS.copy()
+                                servo_targets = bad_servos(
+                                    bend_direction,
+                                    prolonged=False
                                 )
 
                                 send_servo_targets(
@@ -842,7 +1218,7 @@ with PoseLandmarker.create_from_options(
 
 
                             flower_state = (
-                                "BENT + OPEN"
+                                f"BENT {bend_direction} + OPEN"
                             )
 
 
@@ -863,8 +1239,9 @@ with PoseLandmarker.create_from_options(
                                     "PROLONGED_BAD"
                                 )
 
-                                servo_targets = (
-                                    PROLONGED_BAD_SERVOS.copy()
+                                servo_targets = bad_servos(
+                                    bend_direction,
+                                    prolonged=True
                                 )
 
                                 send_servo_targets(
@@ -873,7 +1250,7 @@ with PoseLandmarker.create_from_options(
 
 
                             flower_state = (
-                                "BENT + CLOSED"
+                                f"BENT {bend_direction} + CLOSED"
                             )
 
 
@@ -894,7 +1271,7 @@ with PoseLandmarker.create_from_options(
             (20, 35),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.75,
-            (255, 255, 255),
+            TEXT_COLOR,
             2
         )
 
@@ -913,7 +1290,7 @@ with PoseLandmarker.create_from_options(
 
                 0.6,
 
-                (255, 255, 255),
+                TEXT_COLOR,
 
                 2
             )
@@ -933,7 +1310,7 @@ with PoseLandmarker.create_from_options(
 
                 0.6,
 
-                (255, 255, 255),
+                TEXT_COLOR,
 
                 2
             )
@@ -951,7 +1328,7 @@ with PoseLandmarker.create_from_options(
 
             0.6,
 
-            (255, 255, 255),
+            TEXT_COLOR,
 
             2
         )
@@ -969,7 +1346,7 @@ with PoseLandmarker.create_from_options(
 
             0.6,
 
-            (255, 255, 255),
+            TEXT_COLOR,
 
             2
         )
@@ -987,7 +1364,7 @@ with PoseLandmarker.create_from_options(
 
             0.6,
 
-            (255, 255, 255),
+            TEXT_COLOR,
 
             2
         )
@@ -1010,7 +1387,7 @@ with PoseLandmarker.create_from_options(
 
             0.55,
 
-            (255, 255, 255),
+            TEXT_COLOR,
 
             1
         )
@@ -1061,6 +1438,12 @@ with PoseLandmarker.create_from_options(
 
             bad_start_time = None
 
+            lean_total = 0.0
+
+            bend_direction = None
+
+            switch_start_time = None
+
             good_start_time = None
 
             current_state = "GOOD"
@@ -1074,8 +1457,10 @@ with PoseLandmarker.create_from_options(
             )
 
 
+            # Calibration started: every servo back to 0
             send_servo_targets(
-                servo_targets
+                servo_targets,
+                force=True
             )
 
 
