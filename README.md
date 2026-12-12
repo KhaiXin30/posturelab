@@ -58,26 +58,28 @@ Servo 1 → Stem tendon, bends LEFT → GP15
 Servo 2 → Outer petal string → GP14
 Servo 3 → Inner petal string → GP13
 Servo 4 → Stem tendon, bends RIGHT → GP12
-Servo 5 → Stem tendon 3 → GP11
+Servo 5 → Stem tendon, bends FORWARD → GP11
 ```
 
-The stem bends toward the side the user leans to, as seen in the camera window (which isn't mirrored). Only one of the two stem servos pulls at a time; the other stays at 0:
+The stem bends the way the user leans, as seen in the camera window (which isn't mirrored). Only one of the three stem servos pulls at a time; the others stay at 0:
 
 ```text
-Lean LEFT  → Servo 1 pulls (90° when bad, 180° when bad for longer)
-Lean RIGHT → Servo 4 pulls (90° when bad, 180° when bad for longer)
+Lean LEFT        → Servo 1 pulls (90° when bad, 180° when bad for longer)
+Lean RIGHT       → Servo 4 pulls (90° when bad, 180° when bad for longer)
+Slouch FORWARD   → Servo 5 pulls (90° when bad, 180° when bad for longer)
 ```
 
-The side is decided from the head and torso shift added up over the first 1.5 s of bad posture.
+The direction is decided from the head/torso shift and the forward slouch, added up over the first 1.5 s of bad posture.
 
-While the stem is bent, leaning to the other side for 1 s (`DIRECTION_SWITCH_SECONDS`) switches the bend straight across, without sitting up straight first. The petals stay as they are. The old side's servo lets go first, then the new side's servo pulls about 1 s later, so the two tendons never fight:
+A forward slouch is detected from how high the ears sit above the shoulders, divided by shoulder width. Slouching drops the head toward the shoulders, so the number shrinks. More than a 15 % drop from your calibrated posture (`FORWARD_THRESHOLD`) counts as bad. The live value is shown on screen as `FORWARD CHANGE`. Sitting taller than calibrated is never counted as bad.
+
+While the stem is bent, leaning another way for 1 s (`DIRECTION_SWITCH_SECONDS`) switches the bend straight across, without sitting up straight first. The petals stay as they are. The old side's servo lets go first, then the new side's servo pulls about 1 s later, so the two tendons never fight:
 
 ```text
 Bent right → bent left:   0,0,0,90,0  →  0,0,0,0,0  →  90,0,0,0,0
 Closed right → closed left:  0,180,180,180,0  →  0,180,180,0,0  →  180,180,180,0,0
 ``` If the flower bends the wrong way, swap `LEFT_STEM_SERVO` and `RIGHT_STEM_SERVO` in `posture_flower.py`.
 
-Servo 5 is a stem tendon that isn't used for bending yet.
 
 Servo 2 never moves while servo 1 or servo 4 is above 160° (`STEM_MAX_WHILE_S2_MOVES`). That stem servo is backed off first so the string doesn't snap.
 

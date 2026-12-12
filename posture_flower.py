@@ -58,6 +58,11 @@ CALIBRATION_FRAMES = 60
 HEAD_THRESHOLD = 0.10
 TORSO_THRESHOLD = 5.0
 
+# Forward slouch: how much the ear-to-shoulder height may shrink
+# (compared with your calibrated posture) before it counts as bad.
+# 0.15 = 15 % shorter neck. Lower = more sensitive.
+FORWARD_THRESHOLD = 0.15
+
 
 # ============================================================
 # DISPLAY
@@ -72,26 +77,26 @@ TEXT_COLOR = (0, 0, 0)
 #
 # S1         = stem tendon, bends the stem LEFT  (see LEFT_STEM_SERVO)
 # S4         = stem tendon, bends the stem RIGHT (see RIGHT_STEM_SERVO)
-# S5         = stem tendon, not used for bending right now
+# S5         = stem tendon, bends the stem FORWARD (see FORWARD_STEM_SERVO)
 # S2         = outer petal string  (0 = tight, 180 = loose)
 # S3         = inner petal string  (0 = loose, 180 = pulls petals closed)
 #
 # Moves are sequenced (see build_servo_steps):
 #   Closing: S2 -> 180 first (loosen outer), THEN S3 -> 180 (pull inner)
 #   Opening: S3 -> 0   first (release inner), THEN S2 -> 0   (tighten outer)
-#   S2 never moves while S1 or S4 is above STEM_MAX_WHILE_S2_MOVES:
+#   S2 never moves while S1, S4 or S5 is above STEM_MAX_WHILE_S2_MOVES:
 #   that stem servo is backed off first so the string doesn't snap.
 #
-# Only ONE of S1 / S4 pulls at a time: the side the user leans to.
+# Only ONE of S1 / S4 / S5 pulls at a time: the way the user leans.
 # ============================================================
 
 # Seconds to wait between sequenced steps,
 # so one servo finishes before the next starts
 PETAL_STEP_SECONDS = 1.0
 
-# Highest stem angle allowed (S1 or S4) while S2 is moving
+# Highest stem angle allowed (S1, S4 or S5) while S2 is moving
 STEM_MAX_WHILE_S2_MOVES = 160
-STEM_SERVOS_LIMITED_WHILE_S2_MOVES = ("S1", "S4")
+STEM_SERVOS_LIMITED_WHILE_S2_MOVES = ("S1", "S4", "S5")
 
 STEM_SERVOS = ("S1", "S4", "S5")
 
@@ -101,6 +106,15 @@ STEM_SERVOS = ("S1", "S4", "S5")
 # way, swap these two.
 LEFT_STEM_SERVO = "S1"
 RIGHT_STEM_SERVO = "S4"
+
+# Which servo bends the stem forward (user slouching toward the camera)
+FORWARD_STEM_SERVO = "S5"
+
+STEM_SERVO_FOR_DIRECTION = {
+    "LEFT": LEFT_STEM_SERVO,
+    "RIGHT": RIGHT_STEM_SERVO,
+    "FORWARD": FORWARD_STEM_SERVO
+}
 
 # Stem angle for the side that is pulling
 STEM_BAD_ANGLE = 90
@@ -126,15 +140,13 @@ def bad_servos(direction, prolonged):
     BAD:           stem bends toward `direction`, flower stays open
     PROLONGED BAD: stem bends further toward `direction` + petals close
 
-    Only the stem servo for that side pulls; the other one stays at 0.
+    `direction` is "LEFT", "RIGHT" or "FORWARD".
+    Only the stem servo for that direction pulls; the others stay at 0.
     """
 
     servos = GOOD_SERVOS.copy()
 
-    if direction == "LEFT":
-        stem_servo = LEFT_STEM_SERVO
-    else:
-        stem_servo = RIGHT_STEM_SERVO
+    stem_servo = STEM_SERVO_FOR_DIRECTION[direction]
 
     if prolonged:
         servos[stem_servo] = STEM_PROLONGED_ANGLE
@@ -216,12 +228,12 @@ def build_servo_steps(current, target):
 
 def release_old_stem_side(current, target):
     """
-    If one stem side loosens while the other side tightens,
+    If one stem side loosens while another side tightens,
     return a step where only the loosening happens.
     Otherwise return None.
     """
 
-    sides = (LEFT_STEM_SERVO, RIGHT_STEM_SERVO)
+    sides = tuple(STEM_SERVO_FOR_DIRECTION.values())
 
     loosening = [
         n for n in sides if target[n] < current[n]
@@ -282,7 +294,7 @@ def order_petal_steps(current, target):
 
 def protect_stem_during_s2(current, steps):
     """
-    Whenever S2 moves, S1 and S4 must be at or below
+    Whenever S2 moves, S1, S4 and S5 must be at or below
     STEM_MAX_WHILE_S2_MOVES.
     If one is already above it, back it off in its own step first.
     If the sequence ends with it above the limit, restore it last.
@@ -469,6 +481,7 @@ if not camera.isOpened():
 
 baseline_head = None
 baseline_torso = None
+baseline_neck = None
 
 calibrating = False
 calibration_data = []
@@ -479,7 +492,10 @@ good_start_time = None
 # Lean during the current bad stretch (+ = right, - = left)
 lean_total = 0.0
 
-# Side the stem is bent to: None, "LEFT" or "RIGHT".
+# Forward slouch during the current bad stretch
+forward_total = 0.0
+
+# Side the stem is bent to: None, "LEFT", "RIGHT" or "FORWARD".
 # Locked when the stem first bends, cleared when the flower resets.
 bend_direction = None
 
@@ -538,6 +554,36 @@ def calculate_posture(
     )
 
 
+def calculate_neck_ratio(landmarks):
+    """
+    How high the ears sit above the shoulders, divided by
+    shoulder width (so moving closer to the camera doesn't matter).
+    Slouching forward drops the head toward the shoulders,
+    so this number gets smaller.
+    """
+
+    left_ear = landmarks[7]
+    right_ear = landmarks[8]
+    left_shoulder = landmarks[11]
+    right_shoulder = landmarks[12]
+
+    shoulder_width = math.sqrt(
+        (left_shoulder.x - right_shoulder.x) ** 2
+        +
+        (left_shoulder.y - right_shoulder.y) ** 2
+    )
+
+    if shoulder_width < 0.001:
+
+        return None
+
+    ear_y = (left_ear.y + right_ear.y) / 2
+
+    shoulder_y = (left_shoulder.y + right_shoulder.y) / 2
+
+    return (shoulder_y - ear_y) / shoulder_width
+
+
 # ============================================================
 # DRAW SERVO STATUS
 # ============================================================
@@ -545,7 +591,7 @@ def calculate_posture(
 def draw_servo_status(
     frame,
     servos,
-    start_y=245
+    start_y=280
 ):
 
     y = start_y
@@ -653,6 +699,8 @@ with PoseLandmarker.create_from_options(
 
         torso_change = None
 
+        forward_change = None
+
         bad_duration = 0
 
         recovery_duration = 0
@@ -735,7 +783,16 @@ with PoseLandmarker.create_from_options(
             )
 
 
-            if head_offset is not None:
+            neck_ratio = calculate_neck_ratio(
+                landmarks
+            )
+
+
+            if (
+                head_offset is not None
+                and
+                neck_ratio is not None
+            ):
 
 
                 # ============================================
@@ -825,7 +882,8 @@ with PoseLandmarker.create_from_options(
                     calibration_data.append(
                         (
                             head_offset,
-                            torso_angle
+                            torso_angle,
+                            neck_ratio
                         )
                     )
 
@@ -870,11 +928,25 @@ with PoseLandmarker.create_from_options(
                         )
 
 
+                        baseline_neck = sum(
+
+                            value[2]
+
+                            for value
+                            in calibration_data
+
+                        ) / len(
+                            calibration_data
+                        )
+
+
                         calibrating = False
 
                         bad_start_time = None
 
                         lean_total = 0.0
+
+                        forward_total = 0.0
 
                         bend_direction = None
 
@@ -921,6 +993,14 @@ with PoseLandmarker.create_from_options(
                             )
                         )
 
+                        print(
+                            "Baseline neck:",
+                            round(
+                                baseline_neck,
+                                3
+                            )
+                        )
+
                         print("")
 
 
@@ -944,23 +1024,46 @@ with PoseLandmarker.create_from_options(
                         baseline_torso
                     )
 
+                    # + = neck got shorter (slouching forward)
+                    # - = sitting taller than calibrated (fine)
+                    forward_shift = (
+                        baseline_neck
+                        -
+                        neck_ratio
+                    ) / baseline_neck
+
                     head_change = abs(head_shift)
 
                     torso_change = abs(torso_shift)
 
+                    forward_change = forward_shift
+
 
                     # Which way the user is leaning this frame.
-                    # Each shift is scaled by its threshold so head
-                    # and torso count equally.
+                    # Each shift is scaled by its threshold so head,
+                    # torso and forward slouch count equally.
                     lean_score = (
                         head_shift / HEAD_THRESHOLD
                         +
                         torso_shift / TORSO_THRESHOLD
                     )
 
-                    lean_side = (
-                        "RIGHT" if lean_score > 0 else "LEFT"
+                    forward_score = max(
+                        0.0,
+                        forward_shift / FORWARD_THRESHOLD
                     )
+
+                    if forward_score > abs(lean_score):
+
+                        lean_side = "FORWARD"
+
+                    elif lean_score > 0:
+
+                        lean_side = "RIGHT"
+
+                    else:
+
+                        lean_side = "LEFT"
 
 
                     posture_is_good = (
@@ -974,6 +1077,12 @@ with PoseLandmarker.create_from_options(
                         torso_change
                         <
                         TORSO_THRESHOLD
+
+                        and
+
+                        forward_shift
+                        <
+                        FORWARD_THRESHOLD
                     )
 
 
@@ -1012,6 +1121,8 @@ with PoseLandmarker.create_from_options(
                             bad_start_time = None
 
                             lean_total = 0.0
+
+                            forward_total = 0.0
 
                             switch_start_time = None
 
@@ -1093,6 +1204,8 @@ with PoseLandmarker.create_from_options(
                         # so one noisy frame can't pick the side
                         lean_total += lean_score
 
+                        forward_total += forward_score
+
                         if bad_start_time is None:
 
                             bad_start_time = (
@@ -1117,16 +1230,22 @@ with PoseLandmarker.create_from_options(
                             BAD_CONFIRM_SECONDS
                         ):
 
-                            bend_direction = (
-                                "RIGHT"
-                                if lean_total > 0
-                                else "LEFT"
-                            )
+                            if forward_total > abs(lean_total):
+
+                                bend_direction = "FORWARD"
+
+                            elif lean_total > 0:
+
+                                bend_direction = "RIGHT"
+
+                            else:
+
+                                bend_direction = "LEFT"
 
 
                         # ------------------------------------
                         # SWITCH SIDES WHILE BENT
-                        # Bad (right) -> bad (left) directly,
+                        # Bad (right) -> bad (left / forward) directly,
                         # once the new side has held for
                         # DIRECTION_SWITCH_SECONDS
                         # ------------------------------------
@@ -1316,13 +1435,33 @@ with PoseLandmarker.create_from_options(
             )
 
 
+        if forward_change is not None:
+
+            cv2.putText(
+                frame,
+
+                f"FORWARD CHANGE: "
+                f"{forward_change * 100:.0f}%",
+
+                (20, 130),
+
+                cv2.FONT_HERSHEY_SIMPLEX,
+
+                0.6,
+
+                TEXT_COLOR,
+
+                2
+            )
+
+
         cv2.putText(
             frame,
 
             f"BAD TIME: "
             f"{bad_duration:.1f} s",
 
-            (20, 135),
+            (20, 170),
 
             cv2.FONT_HERSHEY_SIMPLEX,
 
@@ -1340,7 +1479,7 @@ with PoseLandmarker.create_from_options(
             f"FLOWER: "
             f"{flower_state}",
 
-            (20, 170),
+            (20, 205),
 
             cv2.FONT_HERSHEY_SIMPLEX,
 
@@ -1358,7 +1497,7 @@ with PoseLandmarker.create_from_options(
             f"STATE: "
             f"{current_state}",
 
-            (20, 205),
+            (20, 240),
 
             cv2.FONT_HERSHEY_SIMPLEX,
 
@@ -1436,9 +1575,13 @@ with PoseLandmarker.create_from_options(
 
             baseline_torso = None
 
+            baseline_neck = None
+
             bad_start_time = None
 
             lean_total = 0.0
+
+            forward_total = 0.0
 
             bend_direction = None
 
