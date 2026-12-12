@@ -71,6 +71,14 @@ FORWARD_THRESHOLD = 0.15
 # On-screen text colour (B, G, R). (0, 0, 0) = black
 TEXT_COLOR = (0, 0, 0)
 
+# On-screen wording for each direction. Only changes the text in the
+# camera window; the code and servos still use LEFT / RIGHT as before.
+DIRECTION_LABELS = {
+    "LEFT": "RIGHT",
+    "RIGHT": "LEFT",
+    "FORWARD": "FORWARD"
+}
+
 
 # ============================================================
 # SERVO STATES
@@ -1194,7 +1202,7 @@ with PoseLandmarker.create_from_options(
                     else:
 
                         posture_text = (
-                            f"BAD - LEANING {lean_side}"
+                            f"BAD - LEANING {DIRECTION_LABELS[lean_side]}"
                         )
 
                         # Cancel recovery
@@ -1337,7 +1345,7 @@ with PoseLandmarker.create_from_options(
 
 
                             flower_state = (
-                                f"BENT {bend_direction} + OPEN"
+                                f"BENT {DIRECTION_LABELS[bend_direction]} + OPEN"
                             )
 
 
@@ -1369,7 +1377,7 @@ with PoseLandmarker.create_from_options(
 
 
                             flower_state = (
-                                f"BENT {bend_direction} + CLOSED"
+                                f"BENT {DIRECTION_LABELS[bend_direction]} + CLOSED"
                             )
 
 
